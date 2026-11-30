@@ -1178,6 +1178,74 @@ async def api_mail(request):
     items = [m for m in MAIL["items"] if m["ts"] > since]
     return web.json_response({"configured": True, "items": items, "unseen": MAIL["unseen"], "error": MAIL["err"], "now": time.time()}, headers=HCORS2)
 
+POWER = {"ts": 0.0, "data": None}
+
+async def api_power(request):
+    """GET ?key= — графік відключень Львівобленерго (JSON api.loe.lviv.ua) для Джури в браузері."""
+    if request.method == "OPTIONS": return web.Response(headers=HCORS2)
+    if not home_key_ok(request): return web.json_response({"error": "Невірний ключ"}, status=403, headers=HCORS2)
+    if POWER["data"] is not None and time.time() - POWER["ts"] < 120:
+        return web.json_response({"data": POWER["data"], "cached": True, "now": time.time()}, headers=HCORS2)
+    try:
+        st, d = await http_json("GET", "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic")
+    except Exception as e:
+        if POWER["data"] is not None:
+            return web.json_response({"data": POWER["data"], "stale": True, "error": str(e), "now": time.time()}, headers=HCORS2)
+        return web.json_response({"error": f"Львівобленерго недоступне: {e}"}, status=502, headers=HCORS2)
+    if st != 200:
+        return web.json_response({"error": f"Львівобленерго відповіло кодом {st}"}, status=502, headers=HCORS2)
+    POWER["data"], POWER["ts"] = d, time.time()
+    return web.json_response({"data": d, "now": time.time()}, headers=HCORS2)
+
+# ---- Реальний сигнал про світло вдома (сповіщення сигналізації Ajax → телефон → сюди) ----
+PLIVE = {"state": "unknown", "since": 0.0, "events": []}
+_OFF = re.compile(r"(втрач|зник|відсутн|пропал|відключ|вимкнен|lost|loss|power\s*off|outage)", re.I)
+_ON = re.compile(r"(відновл|з'яв|зʼяв|повернул|увімкнен|restor|power\s*on|back)", re.I)
+_PWR = re.compile(r"(живлен|мереж|електр|світл|power|mains|external)", re.I)
+
+def classify_power(text):
+    t = text or ""
+    if _ON.search(t) and _PWR.search(t): return "on"
+    if _OFF.search(t) and _PWR.search(t): return "off"
+    return None
+
+def _dur(sec):
+    m = int(sec // 60)
+    return f"{m // 60} год {m % 60} хв" if m >= 60 else f"{m} хв"
+
+async def api_power_event(request):
+    """GET/POST ?key=&state=on|off  (або &text=<текст сповіщення Ajax>) — сюди пише автоматизація на телефоні."""
+    if request.method == "OPTIONS": return web.Response(headers=HCORS2)
+    body = {}
+    if request.method == "POST":
+        try: body = await request.json()
+        except Exception:
+            try: body = dict(await request.post())
+            except Exception: body = {}
+    if not home_key_ok(request, body): return web.json_response({"error": "Невірний ключ"}, status=403, headers=HCORS2)
+    q = {**request.query, **{k: v for k, v in body.items() if isinstance(v, (str, int))}}
+    st = str(q.get("state") or "").lower()
+    st = {"off": "off", "on": "on", "0": "off", "1": "on", "lost": "off", "restored": "on"}.get(st) or classify_power(str(q.get("text") or q.get("title") or ""))
+    if st not in ("on", "off"):
+        return web.json_response({"ok": False, "ignored": True, "reason": "не схоже на сповіщення про світло"}, headers=HCORS2)
+    now = time.time(); hhmm = datetime.now(KYIV).strftime("%H:%M")
+    if PLIVE["state"] == st:
+        return web.json_response({"ok": True, "duplicate": True, "state": st}, headers=HCORS2)
+    if st == "off":
+        PLIVE.update(state="off", since=now)
+        await tg_send(f"⚡ Світла вдома немає. Зникло о {hhmm}.")
+    else:
+        d = now - PLIVE["since"] if PLIVE["state"] == "off" and PLIVE["since"] else 0
+        if d: PLIVE["events"].append({"off": PLIVE["since"], "on": now, "dur": d}); del PLIVE["events"][:-60]
+        PLIVE.update(state="on", since=now)
+        await tg_send(f"💡 Світло вдома повернулось о {hhmm}." + (f" Не було {_dur(d)}." if d else ""))
+    return web.json_response({"ok": True, "state": st}, headers=HCORS2)
+
+async def api_power_state(request):
+    if request.method == "OPTIONS": return web.Response(headers=HCORS2)
+    if not home_key_ok(request): return web.json_response({"error": "Невірний ключ"}, status=403, headers=HCORS2)
+    return web.json_response({**PLIVE, "now": time.time()}, headers=HCORS2)
+
 HCORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "*"}
 
 def norm_home(t):
@@ -1565,7 +1633,7 @@ async def main():
     await refresh_doc()
     log.info("Джура: документ %s, чат %s", S["uid"], settings().get("tgChat"))
     app = web.Application(); app.router.add_get("/", health); app.router.add_get("/health", health); app.router.add_route("*", "/api/alerts", api_alerts)
-    app.router.add_get("/api/home/poll", api_home_poll); app.router.add_post("/api/home/done", api_home_done); app.router.add_route("*", "/api/home", api_home); app.router.add_route("*", "/api/health", api_health); app.router.add_route("*", "/api/mail", api_mail)
+    app.router.add_get("/api/home/poll", api_home_poll); app.router.add_post("/api/home/done", api_home_done); app.router.add_route("*", "/api/home", api_home); app.router.add_route("*", "/api/health", api_health); app.router.add_route("*", "/api/mail", api_mail); app.router.add_route("*", "/api/power", api_power); app.router.add_route("*", "/api/power/event", api_power_event); app.router.add_route("*", "/api/power/state", api_power_state)
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     st = await bot_state()
