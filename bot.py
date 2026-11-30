@@ -555,13 +555,15 @@ HELP = ("Тут, у Telegram, я вмію: «що в мене завтра», «
         "«нагадай о 18:00 …», «нагадай через 20 хвилин …», «які нагадування»; «запиши …», «нотатки»; "
         "Пульт: «купи молоко й хліб», «що купити», «купив молоко», «що в Злати завтра», «скажи родині …»; "
         "Трекер: «зробив тактику», «випив воду», «спав 7 годин», «витратив 300 на бензин», «що лишилось у трекері»; "
-        "«посилки»; дім: «увімкни світло в залі», «яскравість 40», «світло тепле», «сцена кіно», «вимкни телевізор», «гучніше». Голосові теж розумію. Решту питай — подумаю через Gemini.")
+        "«посилки»; світло: «що зі світлом», «світло завтра», «група вдома 6.1»; дім: «увімкни світло в залі», «яскравість 40», «світло тепле», «сцена кіно», «вимкни телевізор», «гучніше». Голосові теж розумію. Решту питай — подумаю через Gemini.")
 
 
 async def local_command(text):
     t = re.sub(r"^(?:джур\S*)[,!\s]*", "", text.strip(), flags=re.I).rstrip(".!?…").strip()
     low = t.lower().replace("’", "'").replace("ʼ", "'")
     if not low: return None
+    r_pw = await power_command(low)
+    if r_pw: return r_pw
     r_home = await home_command(low)
     if r_home: return r_home
 
@@ -846,6 +848,8 @@ async def morning_brief():
         a = await alerts_state()
         if a is not None: parts.append("🚨 Зараз повітряна тривога!" if a["on"] else "Тривоги у твоїй області немає.")
     except Exception: pass
+    pl = await power_brief_line()
+    if pl: parts.append(pl)
     try:
         ms = await pult_members(); wd = js_weekday(now())
         items = sorted([x for x in await pult_list("logistics") if x.get("weekday") == wd], key=lambda x: x.get("startTime", ""))
@@ -881,6 +885,13 @@ async def morning_brief():
 
 
 async def evening_summary():
+    base = await _evening_base()
+    pe = await power_eve_line()
+    if pe: base = ((base + "\n") if base else "") + pe
+    return base
+
+
+async def _evening_base():
     try:
         tt = await tracker_load(); day = tt["data"].get(ymd()) or {}
         left = [short(h["name"]) for h in tt["habits"] if not day.get(str(h["id"]))]
@@ -958,8 +969,9 @@ MENU_ROWS = [[("☀️ Звіт", "cmd:звіт"), ("📋 План дня", "cmd
              [("🚗 Авто", "cmd:авто"), ("🌦 Погода", "cmd:погода")],
              [("🚨 Тривога?", "cmd:є тривога"), ("💱 Курс", "cmd:курс")],
              [("📅 Календар", "cmd:що в календарі"), ("📦 Посилки", "cmd:посилки")],
-             [("💡 Світло", "home:menu:light"), ("📺 Телевізор", "home:menu:tv")],
-             [("💾 Бекап", "backup"), ("📊 Підсумок тижня", "weekly")]]
+             [("⚡ Графік світла", "cmd:що зі світлом"), ("💡 Лампи", "home:menu:light")],
+             [("📺 Телевізор", "home:menu:tv"), ("💾 Бекап", "backup")],
+             [("📊 Підсумок тижня", "weekly")]]
 
 
 async def send_menu(chat=None):
@@ -1178,8 +1190,6 @@ async def api_mail(request):
     items = [m for m in MAIL["items"] if m["ts"] > since]
     return web.json_response({"configured": True, "items": items, "unseen": MAIL["unseen"], "error": MAIL["err"], "now": time.time()}, headers=HCORS2)
 
-POWER = {"ts": 0.0, "data": None}
-
 async def api_power(request):
     """GET ?key= — графік відключень Львівобленерго (JSON api.loe.lviv.ua) для Джури в браузері."""
     if request.method == "OPTIONS": return web.Response(headers=HCORS2)
@@ -1196,6 +1206,157 @@ async def api_power(request):
         return web.json_response({"error": f"Львівобленерго відповіло кодом {st}"}, status=502, headers=HCORS2)
     POWER["data"], POWER["ts"] = d, time.time()
     return web.json_response({"data": d, "now": time.time()}, headers=HCORS2)
+
+# ---- Графік відключень Львівобленерго (текст для Telegram, ранковий звіт, попередження) ----
+def _flat_strings(o, out=None):
+    out = [] if out is None else out
+    if isinstance(o, str): out.append(o)
+    elif isinstance(o, list):
+        for x in o: _flat_strings(x, out)
+    elif isinstance(o, dict):
+        for x in o.values(): _flat_strings(x, out)
+    return out
+
+def _tm(s):
+    h, m = s.split(":"); return int(h) * 60 + int(m)
+
+def _fm(m): return f"{(m // 60) % 24:02d}:{m % 60:02d}"
+
+POWERCFG = {}
+POWER = {"ts": 0.0, "data": None}
+
+def power_parse(data):
+    txt = "\n".join(_flat_strings(data))
+    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I); txt = re.sub(r"</(p|div|li|h\d)>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt).replace("&nbsp;", " "); txt = re.sub(r"[ \t]+", " ", txt)
+    parts = re.split(r"Графік погодинних відключень на\s+(\d{2})\.(\d{2})\.(\d{4})", txt)
+    days = {}
+    for i in range(1, len(parts) - 3, 4):
+        iso = f"{parts[i + 2]}-{parts[i + 1]}-{parts[i]}"; body = parts[i + 3] or ""
+        am = re.search(r"станом на\s+(\d{1,2}):(\d{2})\s+(\d{2})\.(\d{2})\.(\d{4})", body)
+        as_of = f"{am.group(5)}-{am.group(4)}-{am.group(3)} {int(am.group(1)):02d}:{am.group(2)}" if am else ""
+        groups = {}
+        for m in re.finditer(r"Група\s+(\d\.\d)\.\s*([^\n]*)", body):
+            sent = re.split(r"Група\s+\d\.\d\.", m.group(2))[0]
+            groups[m.group(1)] = [[_tm(a), _tm(b)] for a, b in re.findall(r"з\s+(\d{1,2}:\d{2})\s+до\s+(\d{1,2}:\d{2})", sent)]
+        if not groups: continue
+        if iso in days and days[iso]["asOf"] >= as_of: continue
+        days[iso] = {"asOf": as_of, "asOfTime": f"{int(am.group(1)):02d}:{am.group(2)}" if am else "", "groups": groups}
+    return days
+
+async def power_schedule():
+    if POWER["data"] is None or time.time() - POWER["ts"] > 120:
+        try:
+            st, d = await http_json("GET", "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic")
+            if st == 200: POWER["data"], POWER["ts"] = d, time.time()
+            elif POWER["data"] is None: raise RuntimeError(f"Львівобленерго відповіло кодом {st}")
+        except Exception as e:
+            if POWER["data"] is None: raise
+    return power_parse(POWER["data"])
+
+def power_places():
+    st = settings()
+    return [("home", "вдома", str(st.get("powerHome") or POWERCFG.get("powerHome") or "6.1").strip()), ("work", "на роботі", str(st.get("powerWork") or POWERCFG.get("powerWork") or "4.1").strip())]
+
+def power_ranges(days, iso, group):
+    day = days.get(iso)
+    if not day or group not in day["groups"]: return None
+    out = []
+    for a, b in sorted(day["groups"][group]):
+        if out and a <= out[-1][1]: out[-1][1] = max(out[-1][1], b)
+        else: out.append([a, b])
+    return out
+
+def _rtxt(rs): return ", ".join(f"{_fm(a)}–{_fm(b)}" for a, b in rs)
+def _dur2(m): return f"{m // 60} год" + (f" {m % 60} хв" if m % 60 else "") if m >= 60 else f"{m} хв"
+
+def power_place_text(days, name, group, tomorrow=False):
+    d = now() + (timedelta(days=1) if tomorrow else timedelta()); iso = d.strftime("%Y-%m-%d"); lab = "Завтра" if tomorrow else "Сьогодні"
+    rs = power_ranges(days, iso, group)
+    if rs is None: return f"{lab} {name} (група {group}): графік ще не опублікований."
+    if not rs: return f"{lab} {name} (група {group}): відключень за графіком немає."
+    s = f"{lab} {name} (група {group}): світла не буде {_rtxt(rs)}."
+    if not tomorrow:
+        n = now(); m = n.hour * 60 + n.minute
+        cur = next((r for r in rs if r[0] <= m < r[1]), None); nxt = next((r for r in rs if r[0] > m), None)
+        if cur: s += f" Зараз світла немає, має з'явитись о {_fm(cur[1])} (через {_dur2(cur[1] - m)})."
+        elif nxt: s += f" Найближче відключення о {_fm(nxt[0])}, через {_dur2(nxt[0] - m)}."
+        else: s += " Усі відключення на сьогодні вже позаду."
+    return s
+
+async def power_reply(sel=None):
+    days = await power_schedule(); out = []
+    pl = [p for p in power_places() if not sel or p[0] == sel]
+    live = PLIVE["state"]
+    if (not sel or sel == "home") and live in ("on", "off") and PLIVE["since"]:
+        t = datetime.fromtimestamp(PLIVE["since"], KYIV).strftime("%H:%M")
+        out.append(f"Зараз вдома світла немає: зникло о {t}." if live == "off" else f"Вдома світло є (з {t}).")
+    for _, name, g in pl: out.append(power_place_text(days, name, g))
+    for _, name, g in pl:
+        t = power_place_text(days, name, g, True)
+        if "ще не опублікований" not in t: out.append(t)
+    day = days.get(ymd())
+    if day and day["asOfTime"]: out.append(f"Інформація станом на {day['asOfTime']}.")
+    return "⚡ " + " ".join(out)
+
+async def power_brief_line():
+    try:
+        days = await power_schedule(); iso = ymd(); bits = []
+        for _, name, g in power_places():
+            rs = power_ranges(days, iso, g)
+            if rs: bits.append(f"{name} {_rtxt(rs)}")
+        if bits: return "⚡ Світла не буде: " + "; ".join(bits) + "."
+        return "⚡ Відключень світла за графіком сьогодні немає." if iso in days else None
+    except Exception as e:
+        log.warning("brief power: %s", e); return None
+
+async def power_eve_line():
+    try:
+        days = await power_schedule(); iso = (now() + timedelta(days=1)).strftime("%Y-%m-%d"); bits = []
+        for _, name, g in power_places():
+            rs = power_ranges(days, iso, g)
+            if rs: bits.append(f"{name} {_rtxt(rs)}")
+        return ("⚡ Завтра світла не буде: " + "; ".join(bits) + ".") if bits else None
+    except Exception: return None
+
+async def power_command(low):
+    m = re.fullmatch(r"(?:моя\s+)?(?:група|черга)\s+(?:світла\s+|відключень\s+)?(вдома|дома|удома|на\s+роботі|робота|роботі)?\s*(\d\.\d)", low)
+    if m:
+        work = "робот" in (m.group(1) or ""); key = "powerWork" if work else "powerHome"
+        POWERCFG[key] = m.group(2); await bot_state_set({key: m.group(2)})
+        return f"Записав: {'на роботі' if work else 'вдома'} — група {m.group(2)}."
+    if not re.match(r"(?:що|як)\s+(?:там\s+)?(?:зі|із|з)\s+світл|коли\s+(?:вимкнуть|вимкне|вимикат\S*|не\s+буде|буде)\s+світл|(?:чи\s+)?(?:є|буде)\s+світло|графік\s+(?:відключень|вимкнень|світла)|відключення\s+світла|світло\s+(?:вдома|дома|на\s+роботі|завтра|сьогодні)", low): return None
+    if re.search(r"(?:ввімкни|увімкни|вимкни)", low): return None
+    sel = "work" if "робот" in low else "home" if re.search(r"вдома|дома|удома", low) else None
+    try: return await power_reply(sel)
+    except Exception as e: return f"Не вдалось отримати графік: {e}."
+
+POWER_SENT = []
+
+async def check_power(state):
+    n = now(); hour = n.hour
+    if hour < 7 or hour >= 23: return
+    try: days = await power_schedule()
+    except Exception as e: log.warning("power: %s", e); return
+    sent = list(state.get("powerSent") or POWER_SENT); new = []
+    m = n.hour * 60 + n.minute; iso = ymd(); wd = n.weekday() < 5
+    for key, name, g in power_places():
+        if key == "work" and not (wd and 6 <= hour < 19): continue
+        for a, b in (power_ranges(days, iso, g) or []):
+            lead = a - m
+            for lim, tag, txt in ((15, "15", f"Через {lead} хв вимкнуть світло {name} (до {_fm(b)})."), (60, "60", f"Приблизно через {lead} хв вимкнуть світло {name} до {_fm(b)}. Зарядіть телефон і павербанк.")):
+                if 0 < lead <= lim and (lim == 15 or lead > 15):
+                    k = f"pw:{key}:{iso}:{a}:{tag}"
+                    if k not in sent: new.append(k); await tg_send("⚡ " + txt)
+                    break
+    t_iso = (n + timedelta(days=1)).strftime("%Y-%m-%d"); t = days.get(t_iso)
+    if t:
+        bits = [f"{name} {_rtxt(rs)}" for _, name, g in power_places() for rs in [power_ranges(days, t_iso, g)] if rs]
+        k = f"pwt:{t_iso}:{t['asOf']}"
+        if bits and k not in sent: new.append(k); await tg_send("⚡ З'явився графік на завтра. Світла не буде: " + "; ".join(bits) + ".")
+    if new:
+        sent = (sent + new)[-40:]; state["powerSent"] = sent; POWER_SENT[:] = sent
+        await bot_state_set({"powerSent": sent})
 
 # ---- Реальний сигнал про світло вдома (сповіщення сигналізації Ajax → телефон → сюди) ----
 PLIVE = {"state": "unknown", "since": 0.0, "events": []}
@@ -1466,6 +1627,8 @@ async def scheduler():
             await refresh_doc()
             await check_reminders()
             await check_alerts(state)
+            POWERCFG.update({k: state[k] for k in ("powerHome", "powerWork") if state.get(k)})
+            await check_power(state)
             hm = hhmm(now()); today = ymd()
             brief_at = norm_hm(settings().get("briefTime") or os.environ.get("BRIEF_TIME"), "07:30")
             eve_at = norm_hm(settings().get("eveningTime") or os.environ.get("EVENING_TIME"), "21:00")
